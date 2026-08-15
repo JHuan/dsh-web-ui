@@ -232,7 +232,7 @@ export function makeRoutes(deps: PairRoutesDeps): WebRoute[] {
       ? undefined
       : body.address
     try {
-      const { token, expiresAt } = service.issue(workspaceId, address)
+      const { token, expiresAt, key } = service.issue(workspaceId, address)
       // The default base is the public (tunneled) URL when configured — a
       // phone anywhere can reach it — and the first LAN interface otherwise.
       // An explicit address always names a LAN literal.
@@ -241,7 +241,10 @@ export function makeRoutes(deps: PairRoutesDeps): WebRoute[] {
       const workspaceQuery = workspaceId === undefined ? '' : `&workspace=${encodeURIComponent(workspaceId)}`
       writeJson(res, 200, {
         ok: true,
-        url: `${base}/?pair=${token}${workspaceQuery}`,
+        // The E2E data-channel key rides the URL fragment: browsers never send
+        // fragments to the server, so the key reaches the phone without ever
+        // crossing the wire (or being visible to Cloudflare's edge).
+        url: `${base}/?pair=${token}${workspaceQuery}#key=${key}`,
         token,
         expiresAt,
         // Every constructible base, so a multi-homed panel can switch the

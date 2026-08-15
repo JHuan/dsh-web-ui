@@ -7,6 +7,9 @@
  * reimplemented here over plain fetch.
  */
 
+import { decryptText, encryptText } from '../e2e.ts'
+import { loadKey } from '../e2e-key.ts'
+
 /** Transport-level failure (network, HTTP status, malformed envelope). */
 export class RpcTransportError extends Error {
   constructor(message: string) {
@@ -54,12 +57,14 @@ export async function callUnary<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   const rpcId = mintRpcId()
+  const key = loadKey()
+  const envelopeJson = JSON.stringify({ type: 'client-request', rpcId, method, payload })
   let response: Response
   try {
     response = await fetch(`/m/api/${method}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
+      headers: { 'content-type': key === undefined ? 'application/json' : 'text/plain' },
+      body: key === undefined ? envelopeJson : encryptText(key, envelopeJson),
       ...(signal !== undefined ? { signal } : {}),
     })
   } catch (error) {
@@ -73,7 +78,8 @@ export async function callUnary<T>(
   }
   let envelope: unknown
   try {
-    envelope = await response.json()
+    const text = await response.text()
+    envelope = JSON.parse(key === undefined ? text : decryptText(key, text))
   } catch {
     throw new RpcTransportError('malformed response body')
   }

@@ -44,6 +44,8 @@ export interface TokenRecord {
   workspaceId?: string
   /** LAN IP literal the QR link was built from (optional; default first). */
   address?: string
+  /** E2E data-channel key (hex) bound to this pairing, minted at issue. */
+  key: string
 }
 
 /** One paired device session, keyed by the device id stored in its cookie. */
@@ -52,6 +54,8 @@ export interface DeviceSession {
   createdAt: number
   /** Last time the device passed a gated request or heartbeat. */
   lastSeenAt: number
+  /** E2E data-channel key (hex), copied from the token at accept time. */
+  key: string
 }
 
 /** One tunnel status frame (auto-tunnel only; undefined when disabled). */
@@ -117,12 +121,15 @@ export class UnknownLanAddressError extends Error {
 export interface PairingClock {
   now(): number
   randomToken(): string
+  /** Fresh E2E key material (hex, 64 chars). */
+  randomKey(): string
 }
 
-/** Real clock/entropy: 32 random hex chars per token. */
+/** Real clock/entropy: 32 random hex chars per token, 64 per E2E key. */
 export const defaultClock: PairingClock = {
   now: () => Date.now(),
   randomToken: () => randomBytes(16).toString('hex'),
+  randomKey: () => randomBytes(32).toString('hex'),
 }
 
 /**
@@ -201,12 +208,12 @@ export class PairingService {
    * @param address - optional LAN IP literal the QR must be built from; the
    * default is the public base (when configured) or the first interface.
    * Unknown addresses are refused.
-   * @returns the token secret and its expiry.
+   * @returns the token secret, its expiry, and the E2E data-channel key.
    * @throws {Error} when no reachable base exists (no all-interfaces bind and
    * no public base) — callers surface this as the lan-required state instead
    * of minting an unusable QR.
    */
-  issue(workspaceId?: string, address?: string): { token: string; expiresAt: number } {
+  issue(workspaceId?: string, address?: string): { token: string; expiresAt: number; key: string } {
     if (this.lanBases.size === 0 && this.publicBase === undefined) {
       throw new Error('remote-web-ui: pairing requires a reachable bind (--host 0.0.0.0 or publicBaseUrl)')
     }
@@ -215,6 +222,7 @@ export class PairingService {
     }
     const now = this.clock.now()
     const token = this.clock.randomToken()
+    const key = this.clock.randomKey()
     this.tokens.clear()
     this.stopped = false
     this.tokenSerial += 1
@@ -223,11 +231,12 @@ export class PairingService {
       issuedAt: now,
       expiresAt: now + this.config.tokenTtlMs,
       consumed: false,
+      key,
       ...(workspaceId !== undefined ? { workspaceId } : {}),
       ...(address !== undefined ? { address } : {}),
     })
     this.notify()
-    return { token, expiresAt: now + this.config.tokenTtlMs }
+    return { token, expiresAt: now + this.config.tokenTtlMs, key }
   }
 
   /**
@@ -253,7 +262,7 @@ export class PairingService {
       }
       if (oldest !== undefined) this.devices.delete(oldest.id)
     }
-    this.devices.set(deviceId, { createdAt: now, lastSeenAt: now })
+    this.devices.set(deviceId, { createdAt: now, lastSeenAt: now, key: record.key })
     this.notify()
     return { ok: true, deviceId }
   }
@@ -320,6 +329,11 @@ export class PairingService {
   hasDevice(deviceId: string): boolean {
     const session = this.devices.get(deviceId)
     return session !== undefined && !this.stopped
+  }
+
+  /** The E2E data-channel key bound to a device (undefined when absent). */
+  keyForDevice(deviceId: string): string | undefined {
+    return this.devices.get(deviceId)?.key
   }
 
   /** Subscribe to snapshot changes (each emit passes a fresh snapshot). */

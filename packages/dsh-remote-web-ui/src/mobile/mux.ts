@@ -28,6 +28,8 @@ import type { MuxFrame } from '@deepseek-ai/dsh-host-apiproxy/api/events'
 import { muxFrameSchema } from '@deepseek-ai/dsh-host-apiproxy/api/events.schema'
 import { serverRequestSchema } from '@deepseek-ai/dsh-host-apiproxy/api/rpc.schema'
 import { history as fetchHistory, type HistoryPage } from './api.ts'
+import { decryptText } from '../e2e.ts'
+import { loadKey } from '../e2e-key.ts'
 
 /** Injectable seams for tests. */
 export interface MuxClientOptions {
@@ -241,9 +243,11 @@ export class MuxClient {
 
   private handleMessage(data: string): void {
     if (typeof data !== 'string' || data === '') return
+    const key = loadKey()
     let parsed: unknown
     try {
-      parsed = JSON.parse(data)
+      const json = key === undefined ? data : decryptText(key, data)
+      parsed = JSON.parse(json)
     } catch {
       return
     }

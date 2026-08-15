@@ -26,6 +26,7 @@ import type { RpcRequest } from '@deepseek-ai/dsh-host-apiproxy/api/rpc'
 import { RpcId } from '@deepseek-ai/dsh-host-apiproxy/api/rpc'
 import type { PairingService } from './pairing.ts'
 import { readCookie } from './gate.ts'
+import { decryptText, encryptText } from './e2e.ts'
 
 /** Methods the phone surface may call. Everything else is refused. */
 const MOBILE_ALLOWLIST = new Set([
@@ -104,6 +105,12 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
     return deviceId !== undefined && service.hasDevice(deviceId)
   }
 
+  /** The E2E key for the requesting device (undefined = legacy plaintext device). */
+  const deviceKey = (req: IncomingMessage): string | undefined => {
+    const deviceId = readCookie(req.headers.cookie, service.config.cookieName)
+    return deviceId === undefined ? undefined : service.keyForDevice(deviceId)
+  }
+
   const writeJson = (res: ServerResponse, status: number, body: unknown): void => {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify(body))
@@ -119,32 +126,46 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
       writeJson(res, 403, { ok: false, error: { code: 'unpaired', message: 'mobile session is not paired' } })
       return
     }
+    const key = deviceKey(req)
+    // Key-aware response: a paired device with an E2E key receives encrypted
+    // frames; a legacy device (no key) and the pre-gate error paths stay plain.
+    const respond = (status: number, body: unknown): void => {
+      const json = JSON.stringify(body)
+      if (key === undefined) {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(json)
+      } else {
+        res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end(encryptText(key, json))
+      }
+    }
     const pathname = new URL(req.url ?? '/', 'http://x').pathname
     if (!pathname.startsWith(MOBILE_API_METHOD_PREFIX)) {
-      writeJson(res, 404, { ok: false, error: { code: 'not-found', message: 'unknown mobile api path' } })
+      respond(404, { ok: false, error: { code: 'not-found', message: 'unknown mobile api path' } })
       return
     }
     const method = pathname.slice(MOBILE_API_METHOD_PREFIX.length)
     const local = method === MOBILE_PREFERENCES_METHOD
     if (!MOBILE_ALLOWLIST.has(method) && !local) {
-      writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: `method ${method} is not exposed to the mobile surface` } })
+      respond(403, { ok: false, error: { code: 'forbidden', message: `method ${method} is not exposed to the mobile surface` } })
       return
     }
     let envelope: unknown
     try {
-      envelope = await readJsonBody(req)
+      const raw = await readTextBody(req)
+      envelope = JSON.parse(key === undefined ? raw : decryptText(key, raw))
     } catch {
-      writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'invalid json body' } })
+      respond(400, { ok: false, error: { code: 'bad-request', message: 'invalid json body' } })
       return
     }
     const parsed = envelope as { rpcId?: unknown; payload?: unknown }
     const rpcId = typeof parsed?.rpcId === 'string' ? parsed.rpcId : ''
     if (rpcId === '') {
-      writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'missing rpcId' } })
+      respond(400, { ok: false, error: { code: 'bad-request', message: 'missing rpcId' } })
       return
     }
     if (local) {
-      writeJson(res, 200, {
+      respond(200, {
         type: 'server-response',
         rpcId,
         result: { ok: true, value: { mobileEnterToSend: mobileEnterToSend() } },
@@ -153,10 +174,10 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
     }
     try {
       const response = await dispatch(apiProxy, method, parsed?.payload, rpcId)
-      writeJson(res, 200, response)
+      respond(200, response)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      writeJson(res, 200, {
+      respond(200, {
         type: 'server-response',
         rpcId,
         result: { ok: false, error: { code: 'internal', message } },
@@ -176,6 +197,7 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
       res.end('forbidden')
       return
     }
+    const key = deviceKey(req)
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache',
@@ -203,7 +225,9 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
       const frames = apiProxy.events.mux({ rpcId: RpcId(`mobile-mux-${Date.now().toString(36)}`), payload: {} }, controller.signal)
       for await (const frame of frames) {
         if (closed) break
-        res.write(`data: ${JSON.stringify(frame)}\n\n`)
+        const json = JSON.stringify(frame)
+        const data = key === undefined ? json : encryptText(key, json)
+        res.write(`data: ${data}\n\n`)
       }
     } catch {
       // The stream ended or errored; the EventSource reconnects.
@@ -220,8 +244,8 @@ export function makeMobileApiRoutes(deps: MobileApiDeps): WebRoute[] {
   ]
 }
 
-/** Read a request body as JSON (bounded). */
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+/** Read a request body as UTF-8 text (bounded). */
+async function readTextBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
@@ -230,7 +254,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
     if (size > 64 * 1024) throw new Error('body too large')
     chunks.push(buffer)
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 /** Dispatch one allowlisted method through the host ApiProxy. */

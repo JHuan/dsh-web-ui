@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { ApiProxy } from '@deepseek-ai/dsh-host-apiproxy'
 import { makeMobileApiRoutes } from '../src/mobile-api.ts'
+import { decryptText, encryptText, generateKey } from '../src/e2e.ts'
 
 interface TestServer {
   port: number
@@ -22,6 +23,7 @@ const cookieName = 'dsh_pair'
 const service = {
   config: { cookieName },
   hasDevice: () => true,
+  keyForDevice: () => undefined,
 } as never
 
 /** The resolved mobile composer preference (tests flip it per case). */
@@ -48,7 +50,10 @@ const apiProxy = {
 async function serve(routes: WebRoute[]): Promise<TestServer> {
   const server = createServer((request, response) => {
     const pathname = new URL(request.url ?? '/', 'http://x').pathname
-    const route = routes.find(r => r.kind === 'prefix' && pathname.startsWith(r.path))
+    // Exact routes (the SSE events stream) win over the /m/api prefix, mirroring
+    // the webserver's own match order.
+    const route = routes.find(r => r.kind === 'exact' && r.path === pathname)
+      ?? routes.find(r => r.kind === 'prefix' && pathname.startsWith(r.path))
     if (route === undefined) {
       response.writeHead(404)
       response.end()
@@ -84,6 +89,42 @@ async function call(port: number, method: string): Promise<{ status: number; bod
     })
     req.on('error', reject)
     req.end(body)
+  })
+}
+
+/** One encrypted unary call (the phone's E2E path). */
+async function callEncrypted(port: number, method: string, key: string): Promise<{ status: number; body: string }> {
+  return await new Promise((resolve, reject) => {
+    const body = encryptText(key, JSON.stringify({ type: 'client-request', rpcId: 'probe-1', method, payload: {} }))
+    const req = httpRequest({
+      host: '127.0.0.1', port, path: `/m/api/${method}`, method: 'POST',
+      headers: { 'content-type': 'text/plain', cookie: `${cookieName}=device-1`, 'content-length': Buffer.byteLength(body) },
+    }, (response) => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk) => { chunks.push(chunk as Buffer) })
+      response.on('end', () => {
+        resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') })
+      })
+    })
+    req.on('error', reject)
+    req.end(body)
+  })
+}
+
+/** Open the SSE stream and read it until the host closes it. */
+async function readSse(port: number): Promise<string> {
+  return await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      host: '127.0.0.1', port, path: '/m/api/events.mux', method: 'GET',
+      headers: { cookie: `${cookieName}=device-1` },
+    }, (response) => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk) => { chunks.push(chunk as Buffer) })
+      response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+      response.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    })
+    req.on('error', reject)
+    req.end()
   })
 }
 
@@ -138,6 +179,50 @@ describe('mobile api envelope', () => {
         rpcId: 'probe-1',
         result: { ok: true, value: { mobileEnterToSend: false } },
       })
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('encrypts unary requests and responses when the device has an E2E key', async () => {
+    const key = generateKey()
+    const keyedService = {
+      config: { cookieName },
+      hasDevice: () => true,
+      keyForDevice: () => key,
+    } as never
+    const server = await serve(makeMobileApiRoutes({ service: keyedService, apiProxy, mobileEnterToSend }))
+    try {
+      const { status, body } = await callEncrypted(server.port, 'session.list', key)
+      expect(status).toBe(200)
+      const envelope = JSON.parse(decryptText(key, body)) as { type?: string; rpcId?: string; result?: { ok?: boolean } }
+      expect(envelope.type).toBe('server-response')
+      expect(envelope.rpcId).toBe('probe-1')
+      expect(envelope.result?.ok).toBe(true)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('encrypts SSE frames when the device has an E2E key', async () => {
+    const key = generateKey()
+    const frame = { type: 'session/event', sessionId: 's-1', event: { seq: 1 } }
+    const keyedService = {
+      config: { cookieName },
+      hasDevice: () => true,
+      keyForDevice: () => key,
+    } as never
+    const sseApiProxy = {
+      ...apiProxy,
+      events: { mux: () => (async function* () { yield frame })() },
+    } as unknown as ApiProxy
+    const server = await serve(makeMobileApiRoutes({ service: keyedService, apiProxy: sseApiProxy, mobileEnterToSend }))
+    try {
+      const raw = await readSse(server.port)
+      const line = raw.split('\n').find(l => l.startsWith('data: '))
+      expect(line).toBeDefined()
+      const payload = (line as string).slice('data: '.length)
+      expect(JSON.parse(decryptText(key, payload))).toEqual(frame)
     } finally {
       await server.close()
     }

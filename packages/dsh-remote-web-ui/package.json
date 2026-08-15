@@ -55,6 +55,7 @@
     }
   },
   "dependencies": {
+    "@noble/ciphers": "^1.2.0",
     "cloudflared": "^0.7.3",
     "clsx": "^2.1.1",
     "qrcode.react": "^4.2.0",

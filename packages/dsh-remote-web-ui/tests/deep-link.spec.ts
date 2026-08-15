@@ -3,15 +3,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PAIR_FAILED_MARKER, runPairBootFlow, type PageSurface } from '../src/client/deep-link.ts'
 import { readPairParams, stripParam } from '../src/client/pair-api.ts'
+import { E2E_KEY_STORAGE } from '../src/e2e-key.ts'
 
 afterEach(() => {
   vi.unstubAllGlobals()
   sessionStorage.clear()
+  localStorage.clear()
 })
 
 /** A fake page surface with a mutable URL. */
-function fakePage(search: string): { page: PageSurface; reload: ReturnType<typeof vi.fn>; replaceState: ReturnType<typeof vi.fn>; navigate: ReturnType<typeof vi.fn> } {
-  let href = `http://localhost:3000/${search}`
+function fakePage(search: string, hash = ''): { page: PageSurface; reload: ReturnType<typeof vi.fn>; replaceState: ReturnType<typeof vi.fn>; navigate: ReturnType<typeof vi.fn> } {
+  let href = `http://localhost:3000/${search}${hash}`
   const reload = vi.fn()
   const replaceState = vi.fn((url: string) => { href = url })
   const navigate = vi.fn((url: string) => { href = url })
@@ -95,6 +97,14 @@ describe('runPairBootFlow', () => {
     runPairBootFlow({ get: () => undefined } as never, '?pair=tok-1', page)
     await vi.waitFor(() => expect(sessionStorage.getItem(PAIR_FAILED_MARKER)).toBe('failed'))
     expect(reload).not.toHaveBeenCalled()
+  })
+
+  it('persists the fragment E2E key to localStorage after a successful accept', async () => {
+    const { page } = fakePage('?pair=tok-1', '#key=abc123')
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.stubGlobal('fetch', fetch)
+    runPairBootFlow({ get: () => undefined } as never, '?pair=tok-1', page)
+    await vi.waitFor(() => expect(localStorage.getItem(E2E_KEY_STORAGE)).toBe('abc123'))
   })
 
   it('deep-links into the workspace when paired (no pair param)', async () => {

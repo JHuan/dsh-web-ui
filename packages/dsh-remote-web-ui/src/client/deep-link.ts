@@ -13,6 +13,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { WorkspaceId } from '@deepseek-ai/dsh-client-runtime/client'
 import { acceptPair, readPairParams } from './pair-api.ts'
+import { readKeyFromHash, saveKey } from '../e2e-key.ts'
 
 /** sessionStorage key for the failed-pair notice. */
 export const PAIR_FAILED_MARKER = 'dsh-remote-pair-failed'
@@ -88,6 +89,10 @@ async function runAccept(token: string, page: PageSurface): Promise<void> {
   // (a re-scan would 409), and a failed one must not loop.
   const url = new URL(page.href)
   url.searchParams.delete('pair')
+  // Persist the E2E key carried in the fragment before it is stripped by the
+  // navigation below (the key never crosses the wire, so it must survive here).
+  const key = readKeyFromHash(url.hash)
+  if (ok && key !== undefined) saveKey(key)
   page.replaceState(`${url.pathname}${url.search}${url.hash}`)
   if (ok) {
     // Phones land on the standalone simplified surface (the full desktop UI
